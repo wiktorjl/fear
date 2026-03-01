@@ -1,0 +1,434 @@
+//@version=5
+indicator("Market Fear Gauge Pro [High Sensitivity]", shorttitle="Fear Gauge Pro", overlay=false)
+
+// ========================================
+// Helper Functions
+// ========================================
+// Rate of Change for momentum
+roc(src, period) =>
+    change = src - src[period]
+    src[period] != 0 ? (change / src[period]) * 100 : 0
+
+// Function to normalize weights to prevent code repetition
+f_normalizeWeight(weight, totalWeight, defaultWeight) =>
+    totalWeight > 0 ? weight / totalWeight : defaultWeight
+
+// ========================================
+// Input Parameters
+// ========================================
+// Sensitivity Controls
+sensitivityMode = input.string("Adaptive", "Sensitivity Mode", options=["Low", "Medium", "High", "Adaptive"], group="Sensitivity")
+normPeriod = input.int(126, "Normalization Period (Days)", minval=20, maxval=252, group="Sensitivity")
+fastPeriod_input = input.int(21, "Fast Period (Days)", minval=5, maxval=50, group="Sensitivity")
+slowPeriod_input = input.int(63, "Slow Period (Days)", minval=30, maxval=126, group="Sensitivity")
+
+// Validate that fast period is less than slow period
+fastPeriod = fastPeriod_input
+slowPeriod = slowPeriod_input > fastPeriod_input ? slowPeriod_input : fastPeriod_input + 10
+
+// Component Weights
+vixWeight_input = input.float(0.143, "VIX Weight", minval=0, maxval=1, step=0.01, group="Component Weights")
+breadthWeight_input = input.float(0.143, "Market Breadth Weight", minval=0, maxval=1, step=0.01, group="Component Weights")
+pcWeight_input = input.float(0.143, "Put/Call Weight", minval=0, maxval=1, step=0.01, group="Component Weights")
+safeWeight_input = input.float(0.143, "Safe Haven Weight", minval=0, maxval=1, step=0.01, group="Component Weights")
+momentumWeight_input = input.float(0.143, "Market Momentum Weight", minval=0, maxval=1, step=0.01, group="Component Weights")
+priceStrengthWeight_input = input.float(0.143, "Price Strength Weight", minval=0, maxval=1, step=0.01, group="Component Weights")
+junkBondWeight_input = input.float(0.142, "Junk Bond Weight", minval=0, maxval=1, step=0.01, group="Component Weights")
+cryptoWeight_input = input.float(0.100, "Crypto Weight (Bonus)", minval=0, maxval=1, step=0.01, group="Component Weights")
+
+// Normalize weights to ensure they sum to 1.0
+totalWeight = vixWeight_input + breadthWeight_input + pcWeight_input + safeWeight_input + 
+              momentumWeight_input + priceStrengthWeight_input + junkBondWeight_input + cryptoWeight_input
+vixWeight = f_normalizeWeight(vixWeight_input, totalWeight, 0.143)
+breadthWeight = f_normalizeWeight(breadthWeight_input, totalWeight, 0.143)
+pcWeight = f_normalizeWeight(pcWeight_input, totalWeight, 0.143)
+safeWeight = f_normalizeWeight(safeWeight_input, totalWeight, 0.143)
+momentumWeight = f_normalizeWeight(momentumWeight_input, totalWeight, 0.143)
+priceStrengthWeight = f_normalizeWeight(priceStrengthWeight_input, totalWeight, 0.143)
+junkBondWeight = f_normalizeWeight(junkBondWeight_input, totalWeight, 0.142)
+cryptoWeight = f_normalizeWeight(cryptoWeight_input, totalWeight, 0.100)
+
+// Display Options
+useCNNStyle = input.bool(false, "Use CNN-Style 0-100 Scale", group="Display Settings", inline="1")
+showComponents = input.bool(false, "Show Individual Components", group="Display Settings", inline="2")
+showMomentum = input.bool(true, "Show Momentum Oscillator", group="Display Settings", inline="3")
+showSignals = input.bool(true, "Show Buy/Sell Signals", group="Display Settings", inline="4")
+showTable = input.bool(true, "Show Info Table", group="Display Settings", inline="5")
+debugMode = input.bool(false, "Debug Mode (Show Raw Values)", group="Display Settings", inline="6")
+
+// Alert Thresholds - Separated for clarity
+z_extremeFear = input.float(1.0, "Extreme Fear", step=0.1, group="Alert Levels (Z-Score)", inline="1")
+z_moderateFear = input.float(0.5, "Moderate Fear", step=0.1, group="Alert Levels (Z-Score)", inline="1")
+z_extremeGreed = input.float(-1.0, "Extreme Greed", step=0.1, group="Alert Levels (Z-Score)", inline="2")
+z_moderateGreed = input.float(-0.5, "Moderate Greed", step=0.1, group="Alert Levels (Z-Score)", inline="2")
+
+cnn_extremeFear = input.int(25, "Extreme Fear", step=1, group="Alert Levels (CNN 0-100 Scale)", inline="1")
+cnn_moderateFear = input.int(45, "Moderate Fear", step=1, group="Alert Levels (CNN 0-100 Scale)", inline="1")
+cnn_extremeGreed = input.int(75, "Extreme Greed", step=1, group="Alert Levels (CNN 0-100 Scale)", inline="2")
+cnn_moderateGreed = input.int(55, "Moderate Greed", step=1, group="Alert Levels (CNN 0-100 Scale)", inline="2")
+
+// ========================================
+// Constants and Configuration
+// ========================================
+MCCLELLAN_WEIGHT = 0.4
+VOL_BREADTH_WEIGHT = 0.3
+HL_INDEX_WEIGHT = 0.3
+GOLD_SILVER_HISTORICAL = 70.0 
+DOLLAR_STRENGTH_MULTIPLIER = 3.0
+BOND_FLOWS_MULTIPLIER = 0.02
+YEN_STRENGTH_MULTIPLIER = 2.0
+BTC_DOM_WEIGHT = 0.1
+ETH_BTC_WEIGHT = 0.5
+MOMENTUM_THRESHOLD = 0.2
+MOMENTUM_SCALING = 5.0
+VIX_MOMENTUM_WEIGHT = 0.1
+PC_ROC_WEIGHT = 0.01
+HIGH_VOL_THRESHOLD = 70
+MEDIUM_VOL_THRESHOLD = 50
+HIGH_VOL_MULTIPLIER = 1.3
+MEDIUM_VOL_MULTIPLIER = 1.15
+CNN_MOMENTUM_PERIOD = 125
+
+// ========================================
+// 1. Enhanced VIX Component
+// ========================================
+highest_22 = ta.highest(close, 22)
+highest_11 = ta.highest(close, 11)
+wvf = highest_22 > 0 ? ((highest_22 - low) / highest_22) * 100 : (1 - low/close) * 100
+wvf_fast = highest_11 > 0 ? ((highest_11 - low) / highest_11) * 100 : (1 - low/close) * 100
+
+// Request daily data with a 1-bar offset to prevent repainting
+vix = request.security("CBOE:VIX", "D", close[1], ignore_invalid_symbol=true)
+vix9d = request.security("CBOE:VIX9D", "D", close[1], ignore_invalid_symbol=true)
+vix := na(vix) ? request.security("TVC:VIX", "D", close[1], ignore_invalid_symbol=true) : vix
+
+vix_value = na(vix) ? wvf : vix
+vix_short = na(vix9d) ? wvf_fast : vix9d
+vix_momentum = roc(vix_value, 5)
+vix_combined = (vix_value + vix_short) / 2 + (vix_momentum * VIX_MOMENTUM_WEIGHT)
+
+vix_mean = ta.sma(vix_combined, 50)
+vix_std = ta.stdev(vix_combined, 50)
+vix_zscore = vix_std > 0 ? (vix_combined - vix_mean) / vix_std : 0
+
+// ========================================
+// 2. Enhanced Market Breadth Component
+// ========================================
+advn = request.security("USI:ADVN.NY", "D", close[1], ignore_invalid_symbol=true)
+decl = request.security("USI:DECL.NY", "D", close[1], ignore_invalid_symbol=true)
+upvol = request.security("USI:UVOL", "D", close[1], ignore_invalid_symbol=true)
+dnvol = request.security("USI:DVOL", "D", close[1], ignore_invalid_symbol=true)
+synthetic_breadth = ta.rsi(close, 14) - 50 
+
+adv_dec = not na(advn) and not na(decl) ? advn - decl : 0
+mcclellan = ta.ema(adv_dec, 19) - ta.ema(adv_dec, 39)
+vol_breadth = not na(upvol) and not na(dnvol) ? (upvol - dnvol) / (upvol + dnvol) : 0
+
+high52w = request.security("USI:MAHH", "D", close[1], ignore_invalid_symbol=true)
+low52w = request.security("USI:MALL", "D", close[1], ignore_invalid_symbol=true)
+hl_index = not na(high52w) and not na(low52w) ? (high52w - low52w) / (high52w + low52w) : 0
+
+breadth_raw = (mcclellan / 100) * MCCLELLAN_WEIGHT + vol_breadth * VOL_BREADTH_WEIGHT + hl_index * HL_INDEX_WEIGHT
+breadth_composite = (math.abs(breadth_raw) < 0.001) ? synthetic_breadth / 100 : breadth_raw 
+
+breadth_mean = ta.sma(breadth_composite, 50)
+breadth_std = ta.stdev(breadth_composite, 50)
+breadth_zscore = breadth_std > 0 ? (breadth_composite - breadth_mean) / breadth_std : 0
+
+// ========================================
+// 3. Enhanced Put/Call Ratio Component
+// ========================================
+pc_total = request.security("USI:PCC", "D", close[1], ignore_invalid_symbol=true)
+pc_equity = request.security("USI:PCE", "D", close[1], ignore_invalid_symbol=true)
+pc_index = request.security("USI:PCI", "D", close[1], ignore_invalid_symbol=true)
+synthetic_pc = close > 0 ? ta.atr(14) / close * 100 : 1.0
+
+smart_money = not na(pc_index) and not na(pc_equity) and pc_equity > 0 ? pc_index / pc_equity : 1
+pc_combined = not na(pc_total) ? pc_total : (synthetic_pc / 10 + 1.0)
+pc_combined := pc_combined * (smart_money > 1.2 ? 1.2 : smart_money < 0.8 ? 0.8 : 1.0)
+pc_roc = roc(pc_combined, 5)
+pc_final = pc_combined + (pc_roc * PC_ROC_WEIGHT)
+pc_smoothed = ta.ema(pc_final, 5)
+
+pc_mean = ta.sma(pc_smoothed, 50)
+pc_std = ta.stdev(pc_smoothed, 50)
+pc_zscore = pc_std > 0 ? (pc_smoothed - pc_mean) / pc_std : 0
+
+// ========================================
+// 4. Enhanced Safe Haven Component
+// ========================================
+gold = request.security("TVC:GOLD", "D", close[1], ignore_invalid_symbol=true)
+silver = request.security("TVC:SILVER", "D", close[1], ignore_invalid_symbol=true)
+dxy = request.security("TVC:DXY", "D", close[1], ignore_invalid_symbol=true)
+tlt = request.security("NASDAQ:TLT", "D", close[1], ignore_invalid_symbol=true)
+usdjpy = request.security("FX:USDJPY", "D", close[1], ignore_invalid_symbol=true)
+
+gold_silver = not na(gold) and not na(silver) and silver > 0 ? gold / silver : GOLD_SILVER_HISTORICAL
+dollar_strength = not na(dxy) ? dxy / 100 : 1
+bond_flows = not na(tlt) ? roc(tlt, 10) : 0
+yen_strength = not na(usdjpy) and usdjpy > 0 ? 100 / usdjpy : 1
+
+safe_haven_composite = (gold_silver / GOLD_SILVER_HISTORICAL - 1) * YEN_STRENGTH_MULTIPLIER +
+                       (dollar_strength - 1) * DOLLAR_STRENGTH_MULTIPLIER +
+                       bond_flows * BOND_FLOWS_MULTIPLIER +
+                       (yen_strength - 1) * YEN_STRENGTH_MULTIPLIER
+
+safe_mean = ta.sma(safe_haven_composite, 50)
+safe_std = ta.stdev(safe_haven_composite, 50)
+safe_haven_zscore = safe_std > 0 ? (safe_haven_composite - safe_mean) / safe_std : 0
+
+// ========================================
+// 5. CNN-Style Market Momentum Component
+// ========================================
+spx_cnn = request.security("SP:SPX", "D", close[1], ignore_invalid_symbol=true)
+spx_cnn := na(spx_cnn) ? request.security("SPY", "D", close[1], ignore_invalid_symbol=true) : spx_cnn
+spx_cnn := na(spx_cnn) ? close : spx_cnn
+spx_ma125 = ta.sma(spx_cnn, CNN_MOMENTUM_PERIOD)
+market_momentum_raw = not na(spx_cnn) and not na(spx_ma125) and spx_ma125 > 0 ? 
+                      (spx_cnn - spx_ma125) / spx_ma125 * 100 : 0
+
+momentum_mean = ta.sma(market_momentum_raw, 50)
+momentum_std = ta.stdev(market_momentum_raw, 50)
+market_momentum_zscore = momentum_std > 0 ? (market_momentum_raw - momentum_mean) / momentum_std : 0
+
+// ========================================
+// 6. Enhanced Stock Price Strength Component
+// ========================================
+// NOTE: This component uses the same raw data (high52w, low52w) as the hl_index in the Breadth component.
+// This effectively gives this data source a double weighting in the final gauge.
+price_strength_ratio = not na(high52w) and not na(low52w) and (high52w + low52w) > 0 ? 
+                       (high52w - low52w) / (high52w + low52w) * 100 : 0
+
+price_mean = ta.sma(price_strength_ratio, 50)
+price_std = ta.stdev(price_strength_ratio, 50)
+price_strength_zscore = price_std > 0 ? (price_strength_ratio - price_mean) / price_std : 0
+
+// ========================================
+// 7. Junk Bond Demand Component
+// ========================================
+hy_bonds = request.security("HYG", "D", close[1], ignore_invalid_symbol=true)
+treasury = request.security("NASDAQ:TLT", "D", close[1], ignore_invalid_symbol=true)
+sma_value = ta.sma(close, 20)
+synthetic_spread = sma_value > 0 ? ta.stdev(close, 20) / sma_value * 100 : 1.0
+junk_spread = not na(hy_bonds) and not na(treasury) and treasury > 0 ? 
+              (treasury - hy_bonds) / treasury * 100 : synthetic_spread
+
+junk_mean = ta.sma(junk_spread, 50)
+junk_std = ta.stdev(junk_spread, 50)
+junk_bond_zscore = junk_std > 0 ? (junk_spread - junk_mean) / junk_std : 0
+
+// ========================================
+// 8. Enhanced Crypto Fear Component
+// ========================================
+btc = request.security("BTCUSD", "D", close[1], ignore_invalid_symbol=true)
+eth = request.security("ETHUSD", "D", close[1], ignore_invalid_symbol=true)
+btc_dom = request.security("CRYPTOCAP:BTC.D", "D", close[1], ignore_invalid_symbol=true)
+spx = request.security("SP:SPX", "D", close[1], ignore_invalid_symbol=true)
+
+chart_volatility = ta.atr(7) / close * 100
+btc_volatility = not na(btc) and btc > 0 ? ta.atr(7) / btc * 100 : chart_volatility
+eth_btc = not na(eth) and not na(btc) and btc > 0 ? eth / btc : 0.05
+eth_btc_roc = roc(eth_btc, 10)
+btc_dom_change = not na(btc_dom) ? roc(btc_dom, 10) : 0
+btc_returns = roc(btc, 1)
+spx_returns = roc(spx, 1)
+btc_spx_corr = ta.correlation(btc_returns, spx_returns, 30)
+
+crypto_fear = btc_volatility * math.abs(btc_spx_corr) +
+              btc_dom_change * BTC_DOM_WEIGHT -
+              eth_btc_roc * ETH_BTC_WEIGHT
+
+crypto_mean = ta.sma(crypto_fear, 50)
+crypto_std = ta.stdev(crypto_fear, 50)
+crypto_zscore = crypto_std > 0 ? (crypto_fear - crypto_mean) / crypto_std : 0
+
+// ========================================
+// Momentum and Volatility Adjustments
+// ========================================
+market_vol = close > 0 ? ta.atr(20) / close * 100 : 0
+vol_regime = ta.percentrank(market_vol, 100)
+vol_multiplier = vol_regime > HIGH_VOL_THRESHOLD ? HIGH_VOL_MULTIPLIER : vol_regime > MEDIUM_VOL_THRESHOLD ? MEDIUM_VOL_MULTIPLIER : 1.0
+
+// ========================================
+// Composite Fear Gauge Calculation
+// ========================================
+fear_gauge_raw = (vix_zscore * vixWeight * vol_multiplier + 
+                  breadth_zscore * breadthWeight + 
+                  pc_zscore * pcWeight + 
+                  safe_haven_zscore * safeWeight + 
+                  market_momentum_zscore * momentumWeight +
+                  price_strength_zscore * priceStrengthWeight +
+                  junk_bond_zscore * junkBondWeight +
+                  crypto_zscore * cryptoWeight)
+
+fear_gauge_fast = ta.ema(fear_gauge_raw, fastPeriod)
+fear_gauge_slow = ta.ema(fear_gauge_raw, slowPeriod)
+
+fear_gauge_base = sensitivityMode == "High" ? fear_gauge_raw :
+                  sensitivityMode == "Medium" ? fear_gauge_fast :
+                  sensitivityMode == "Low" ? fear_gauge_slow :
+                  sensitivityMode == "Adaptive" ? (fear_gauge_fast * vol_multiplier + fear_gauge_slow) / 2 :
+                  fear_gauge_fast
+
+// Apply CNN-style 0-100 scaling if enabled (maps z-score range of -2 to 2 onto 0-100)
+fear_gauge = useCNNStyle ? 
+             math.max(0, math.min(100, (fear_gauge_base + 2) * 25)) : 
+             fear_gauge_base
+
+fear_momentum = fear_gauge - fear_gauge[10]
+fear_acceleration = fear_momentum - fear_momentum[5]
+
+// ========================================
+// Signal Generation
+// ========================================
+// Select active thresholds based on display mode
+extremeFear_level = useCNNStyle ? cnn_extremeFear : z_extremeFear
+moderateFear_level = useCNNStyle ? cnn_moderateFear : z_moderateFear
+extremeGreed_level = useCNNStyle ? cnn_extremeGreed : z_extremeGreed
+moderateGreed_level = useCNNStyle ? cnn_moderateGreed : z_moderateGreed
+
+// Signal conditions
+extremeFearSignal = useCNNStyle ? fear_gauge <= extremeFear_level : fear_gauge >= extremeFear_level
+moderateFearSignal = useCNNStyle ? (fear_gauge > extremeFear_level and fear_gauge <= moderateFear_level) : (fear_gauge > moderateFear_level and fear_gauge <= extremeFear_level)
+extremeGreedSignal = useCNNStyle ? fear_gauge >= extremeGreed_level : fear_gauge <= extremeGreed_level
+moderateGreedSignal = useCNNStyle ? (fear_gauge >= moderateGreed_level and fear_gauge < extremeGreed_level) : (fear_gauge < moderateGreed_level and fear_gauge >= extremeGreed_level)
+
+momentumBuy = fear_momentum > MOMENTUM_THRESHOLD and fear_acceleration > 0 and (useCNNStyle ? fear_gauge < 50 : fear_gauge > 0)
+momentumSell = fear_momentum < -MOMENTUM_THRESHOLD and fear_acceleration < 0 and (useCNNStyle ? fear_gauge > 50 : fear_gauge < 0)
+
+// ========================================
+// Plotting
+// ========================================
+gauge_color = extremeFearSignal ? color.new(color.green, 0) :
+              moderateFearSignal ? color.new(color.lime, 20) :
+              extremeGreedSignal ? color.new(color.red, 0) :
+              moderateGreedSignal ? color.new(color.orange, 20) :
+              color.new(color.gray, 20)
+
+p_main = plot(fear_gauge, "Fear Gauge", color=gauge_color, linewidth=3)
+plot(fear_gauge_fast, "Fast MA", color=color.new(color.white, 70), linewidth=1, display=display.none)
+plot(fear_gauge_slow, "Slow MA", color=color.new(color.yellow, 70), linewidth=1, display=display.none)
+
+plot(showMomentum ? fear_momentum * MOMENTUM_SCALING : na, "Momentum", color=color.new(color.aqua, 40), style=plot.style_histogram)
+
+// Zone lines use the active thresholds
+h_extreme_fear = hline(extremeFear_level, "Extreme Fear", color=color.new(color.green, 50), linestyle=hline.style_solid)
+h_moderate_fear = hline(moderateFear_level, "Moderate Fear", color=color.new(color.green, 70), linestyle=hline.style_dashed)
+h_zero = hline(useCNNStyle ? 50 : 0, "Neutral", color=color.new(color.gray, 70), linestyle=hline.style_dotted)
+h_moderate_greed = hline(moderateGreed_level, "Moderate Greed", color=color.new(color.red, 70), linestyle=hline.style_dashed)
+h_extreme_greed = hline(extremeGreed_level, "Extreme Greed", color=color.new(color.red, 50), linestyle=hline.style_solid)
+
+fill(h_extreme_fear, h_moderate_fear, color=color.new(color.green, 90))
+fill(h_moderate_fear, h_zero, color=color.new(color.green, 95))
+fill(h_zero, h_moderate_greed, color=color.new(color.red, 95))
+fill(h_moderate_greed, h_extreme_greed, color=color.new(color.red, 90))
+
+plot(showComponents ? vix_zscore : na, "VIX Z-Score", color=color.new(color.orange, 60))
+plot(showComponents ? breadth_zscore : na, "Breadth Z-Score", color=color.new(color.blue, 60))
+plot(showComponents ? pc_zscore : na, "Put/Call Z-Score", color=color.new(color.purple, 60))
+plot(showComponents ? safe_haven_zscore : na, "Safe Haven Z-Score", color=color.new(color.yellow, 60))
+plot(showComponents ? market_momentum_zscore : na, "Market Momentum Z-Score", color=color.new(color.green, 60))
+plot(showComponents ? price_strength_zscore : na, "Price Strength Z-Score", color=color.new(color.blue, 70))
+plot(showComponents ? junk_bond_zscore : na, "Junk Bond Z-Score", color=color.new(color.red, 60))
+plot(showComponents ? crypto_zscore : na, "Crypto Z-Score", color=color.new(color.aqua, 60))
+
+plot(debugMode ? fear_gauge_raw : na, "Raw Gauge", color=color.new(color.orange, 30))
+plot(debugMode ? vix_zscore : na, "VIX Z", color=color.new(color.red, 40))
+
+// ========================================
+// Signal Plots
+// ========================================
+extremeFearCross = useCNNStyle ? ta.crossunder(fear_gauge, extremeFear_level) : ta.crossover(fear_gauge, extremeFear_level)
+extremeGreedCross = useCNNStyle ? ta.crossover(fear_gauge, extremeGreed_level) : ta.crossunder(fear_gauge, extremeGreed_level)
+moderateFearCross = useCNNStyle ? ta.crossunder(fear_gauge, moderateFear_level) : ta.crossover(fear_gauge, moderateFear_level)
+moderateGreedCross = useCNNStyle ? ta.crossover(fear_gauge, moderateGreed_level) : ta.crossunder(fear_gauge, moderateGreed_level)
+notInExtremeFear = not extremeFearSignal
+notInExtremeGreed = not extremeGreedSignal
+
+plotshape(showSignals and extremeFearCross ? true : na, "Extreme Fear Cross", shape.triangleup, location.bottom, color.green, size=size.normal)
+plotshape(showSignals and extremeGreedCross ? true : na, "Extreme Greed Cross", shape.triangledown, location.top, color.red, size=size.normal)
+plotshape(showSignals and moderateFearCross and notInExtremeFear ? true : na, "Moderate Fear Cross", shape.triangleup, location.bottom, color.new(color.green, 30), size=size.small)
+plotshape(showSignals and moderateGreedCross and notInExtremeGreed ? true : na, "Moderate Greed Cross", shape.triangledown, location.top, color.new(color.red, 30), size=size.small)
+plotshape(showSignals and momentumBuy and notInExtremeFear ? true : na, "Momentum Buy", shape.circle, location.bottom, color.new(color.lime, 50), size=size.tiny)
+plotshape(showSignals and momentumSell and notInExtremeGreed ? true : na, "Momentum Sell", shape.circle, location.top, color.new(color.orange, 50), size=size.tiny)
+
+// ========================================
+// Info Table
+// ========================================
+var table infoTable = table.new(position.top_right, 3, 9, bgcolor=color.new(color.black, 80))
+
+if showTable and barstate.islast
+    table.cell(infoTable, 0, 0, "Metric", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 0, "Value", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 2, 0, "Signal", text_color=color.white, text_size=size.small)
+    
+    table.cell(infoTable, 0, 1, "FEAR GAUGE", text_color=color.yellow, text_size=size.normal)
+    table.cell(infoTable, 1, 1, str.tostring(fear_gauge, "#.##"), text_color=gauge_color, text_size=size.normal)
+    signal_text = extremeFearSignal ? "BUY" : extremeGreedSignal ? "SELL" : 
+                  moderateFearSignal ? "Buy?" : moderateGreedSignal ? "Sell?" : "WAIT"
+    signal_color = extremeFearSignal ? color.green : extremeGreedSignal ? color.red : 
+                   moderateFearSignal ? color.lime : moderateGreedSignal ? color.orange : color.gray
+    table.cell(infoTable, 2, 1, signal_text, text_color=signal_color, text_size=size.normal)
+    
+    table.cell(infoTable, 0, 2, "Momentum", text_color=color.aqua, text_size=size.small)
+    table.cell(infoTable, 1, 2, str.tostring(fear_momentum, "#.##"), 
+               text_color=fear_momentum > 0 ? color.green : color.red, text_size=size.small)
+    table.cell(infoTable, 2, 2, fear_acceleration > 0 ? "↑" : "↓", 
+               text_color=fear_acceleration > 0 ? color.green : color.red, text_size=size.small)
+    
+    table.cell(infoTable, 0, 3, "VIX/Vol", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 3, str.tostring(vix_zscore, "#.##"), 
+               text_color=vix_zscore > 0.5 ? color.green : vix_zscore < -0.5 ? color.red : color.white, 
+               text_size=size.tiny)
+    
+    table.cell(infoTable, 0, 4, "Breadth", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 4, str.tostring(breadth_zscore, "#.##"), 
+               text_color=breadth_zscore < -0.5 ? color.green : breadth_zscore > 0.5 ? color.red : color.white, 
+               text_size=size.tiny)
+    
+    table.cell(infoTable, 0, 5, "Put/Call", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 5, str.tostring(pc_zscore, "#.##"), 
+               text_color=pc_zscore > 0.5 ? color.green : pc_zscore < -0.5 ? color.red : color.white, 
+               text_size=size.tiny)
+    
+    table.cell(infoTable, 0, 6, "Safe Haven", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 6, str.tostring(safe_haven_zscore, "#.##"), 
+               text_color=safe_haven_zscore > 0.5 ? color.green : safe_haven_zscore < -0.5 ? color.red : color.white, 
+               text_size=size.tiny)
+    
+    table.cell(infoTable, 0, 7, "Crypto", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 7, str.tostring(crypto_zscore, "#.##"), 
+               text_color=crypto_zscore > 0.5 ? color.green : crypto_zscore < -0.5 ? color.red : color.white, 
+               text_size=size.tiny)
+    
+    table.cell(infoTable, 0, 8, "Vol Regime", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 8, str.tostring(vol_regime, "#") + "%", 
+               text_color=vol_regime > 70 ? color.red : vol_regime < 30 ? color.green : color.white, 
+               text_size=size.tiny)
+
+// ========================================
+// Enhanced Alerts
+// ========================================
+alertcondition(extremeFearCross, 
+               title="Extreme Fear Alert", 
+               message="EXTREME FEAR: Strong Buy Signal at {{close}}")
+
+alertcondition(extremeGreedCross, 
+               title="Extreme Greed Alert", 
+               message="EXTREME GREED: Strong Sell Signal at {{close}}")
+
+alertcondition(momentumBuy, 
+               title="Momentum Buy Alert", 
+               message="Fear Momentum Building: Early Buy Signal at {{close}}")
+
+alertcondition(momentumSell, 
+               title="Momentum Sell Alert", 
+               message="Greed Momentum Building: Early Sell Signal at {{close}}")
+
+alertcondition(fear_gauge > moderateFear_level and close < close[20], 
+               title="Bullish Divergence", 
+               message="DIVERGENCE: Price falling but fear rising at {{close}}")
+
+alertcondition(fear_gauge < moderateGreed_level and close > close[20], 
+               title="Bearish Divergence", 
+               message="DIVERGENCE: Price rising but greed rising at {{close}}")
