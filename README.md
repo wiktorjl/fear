@@ -1,4 +1,4 @@
-# Market Fear Gauge Pro
+# Market Fear Gauge
 
 A comprehensive market sentiment indicator for TradingView built in Pine Script v5. It combines multiple fear/greed components to analyze market conditions and generate trading signals.
 
