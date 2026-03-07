@@ -2,6 +2,8 @@
 
 A comprehensive market sentiment indicator for TradingView built in Pine Script v5. It combines multiple fear/greed components to analyze market conditions and generate trading signals.
 
+<img width="1583" height="514" alt="image" src="https://github.com/user-attachments/assets/08226f5f-e9f2-434e-b212-da5120254ab0" />
+
 ## Features
 
 - **VIX Component** - Volatility index analysis with Williams VIX Fix fallback
@@ -30,3 +32,4 @@ A comprehensive market sentiment indicator for TradingView built in Pine Script 
 2. Add a new indicator
 3. Paste the contents of `fear.pine` into the Pine Script editor
 4. Configure component weights and sensitivity to your preference
+
