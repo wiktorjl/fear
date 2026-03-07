@@ -192,16 +192,24 @@ momentum_std = ta.stdev(market_momentum_raw, 50)
 market_momentum_zscore = momentum_std > 0 ? (market_momentum_raw - momentum_mean) / momentum_std : 0
 
 // ========================================
-// 6. Enhanced Stock Price Strength Component
+// 6. Market Concentration / Price Strength Component (RSP/SPY)
 // ========================================
-// NOTE: This component uses the same raw data (high52w, low52w) as the hl_index in the Breadth component.
-// This effectively gives this data source a double weighting in the final gauge.
-price_strength_ratio = not na(high52w) and not na(low52w) and (high52w + low52w) > 0 ? 
-                       (high52w - low52w) / (high52w + low52w) * 100 : 0
+// Measures equal-weight vs cap-weight S&P 500 ratio.
+// Falling ratio = narrow leadership (fragile/greedy), Rising = broad participation (healthy)
+rsp = request.security("AMEX:RSP", "D", close[1], ignore_invalid_symbol=true)
+spy = request.security("AMEX:SPY", "D", close[1], ignore_invalid_symbol=true)
 
-price_mean = ta.sma(price_strength_ratio, 50)
-price_std = ta.stdev(price_strength_ratio, 50)
-price_strength_zscore = price_std > 0 ? (price_strength_ratio - price_mean) / price_std : 0
+// Fallback: use chart's own RSI mean-reversion as synthetic breadth proxy
+rsp_spy_ratio = not na(rsp) and not na(spy) and spy > 0 ? rsp / spy : na
+rsp_spy_roc = not na(rsp_spy_ratio) ? roc(rsp_spy_ratio, 20) : (ta.rsi(close, 14) - 50) / 50
+
+// Positive ROC = broadening participation (less fear)
+// Negative ROC = narrowing leadership (more fear, so we invert)
+price_strength_raw = -rsp_spy_roc
+
+price_mean = ta.sma(price_strength_raw, 50)
+price_std = ta.stdev(price_strength_raw, 50)
+price_strength_zscore = price_std > 0 ? (price_strength_raw - price_mean) / price_std : 0
 
 // ========================================
 // 7. Junk Bond Demand Component
